@@ -24,7 +24,6 @@ import './widgets/lyrics.js';
 import './widgets/clipboard.js';
 import './widgets/prayer-times.js';
 import './widgets/slack.js';
-import './widgets/trello.js';
 import './widgets/klipper.js';
 import './widgets/github-stars.js';
 import './widgets/bambu.js';
@@ -265,53 +264,6 @@ export const chime = (volume, tone = false) => {
 };
 /** The tone chosen in Settings › Display for a sound ('finish', 'approval' or 'notify'), or the one it always had (#1210). */
 export const soundTone = (sound) => PhoneBoxTones.pick(cfg.display?.[sound + 'Tone'], sound);
-
-const customSounds = new Map();
-const playBuffer = (buf, volume) => {
-  playSound((ctx, lead) => {
-    const src = ctx.createBufferSource();
-    const gain = ctx.createGain();
-    src.buffer = buf;
-    gain.gain.value = Math.min(100, Math.max(10, +volume || 60)) / 100;
-    src.connect(gain);
-    gain.connect(ctx.destination);
-    src.start(ctx.currentTime + lead);
-    return buf.duration || 0;
-  });
-};
-/** Plays the user's uploaded clip for a sound ('finish', 'approval', 'notify') when present, falling back to its built-in tone (#1339). */
-export const playConfiguredSound = (sound, volume, canPlay) => {
-  const allowed = () => !nightOn && (!canPlay || canPlay());
-  if (!allowed()) return;
-  const rev = cfg.soundRevs?.[sound];
-  if (!rev) { chime(volume, soundTone(sound)); return; }
-  const cached = customSounds.get(sound);
-  if (cached && cached.rev === rev && cached.buffer) { playBuffer(cached.buffer, volume); return; }
-  const Ctx = window.AudioContext || window.webkitAudioContext;
-  if (!Ctx) return;
-  if (!chimeCtx) chimeCtx = new Ctx();
-  const ctx = chimeCtx;
-  if (!cached || cached.rev !== rev) {
-    const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), 2500);
-    const deadline = new Promise((_, fail) => setTimeout(() => fail(new Error('timeout')), 2500));
-    const work = fetch(`${API}/sound/${encodeURIComponent(sound)}?v=${encodeURIComponent(String(rev))}`, { headers: PANEL_HEADERS, signal: ctl.signal })
-      .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error('HTTP ' + r.status))))
-      .then((ab) => ctx.decodeAudioData(ab))
-      .then((buf) => {
-        if (customSounds.get(sound)?.promise === promise) customSounds.set(sound, { rev, buffer: buf });
-        return buf;
-      });
-    work.catch(() => {});
-    const promise = Promise.race([work, deadline]).finally(() => clearTimeout(timer));
-    promise.catch(() => { if (customSounds.get(sound)?.promise === promise) customSounds.delete(sound); });
-    customSounds.set(sound, { rev, promise });
-  }
-  customSounds.get(sound).promise.then(
-    (buf) => { if (allowed() && cfg.soundRevs?.[sound] === rev) playBuffer(buf, volume); },
-    () => { if (allowed()) chime(volume, soundTone(sound)); }
-  );
-};
 export const transport = () => { try { return bridge ? bridge.transport() : ''; } catch (_) { return ''; } };
 
 /** h('div', 'cls', child, 'text', [more]) */
@@ -820,8 +772,7 @@ export const METRICS = {
       return shortGpu(g.name) || tp('Active');
     }, title: (s) => gpuOf(s)?.name },
   ram: { label: 'RAM', name: 'Memory', color: '--ram', unit: 'GB', max: (s) => s.pc?.ramTotalGb || 1, val: (s) => s.pc?.ramUsedGb, fmt: r1,
-    pct: (s) => (Number.isFinite(s.pc?.ramUsedGb) && s.pc.ramTotalGb > 0 ? (s.pc.ramUsedGb / s.pc.ramTotalGb) * 100 : null),
-    sub: (s) => (s.pc?.ramTotalGb > 0 ? `${r1(s.pc.ramUsedGb)} / ${Math.round(s.pc.ramTotalGb)} ${tp('GB')}` : '') },
+    pct: (s) => (s.pc ? (s.pc.ramUsedGb / s.pc.ramTotalGb) * 100 : null), sub: (s) => (s.pc && s.pc.ramTotalGb ? `${r1(s.pc.ramUsedGb)} / ${Math.round(s.pc.ramTotalGb)} ${tp('GB')}` : '') },
   swap: { label: 'SWAP', name: 'Swap', color: '--swap', unit: 'GB', max: (s) => s.pc?.swapTotalGb || 1, val: (s) => s.pc?.swapUsedGb, fmt: swapGb,
     pct: (s) => (s.pc?.swapTotalGb ? (s.pc.swapUsedGb / s.pc.swapTotalGb) * 100 : null),
     sub: (s) => (s.pc?.swapTotalGb ? `${swapGb(s.pc.swapUsedGb)} / ${swapGb(s.pc.swapTotalGb)} ${tp('GB')}` : tp('No swap')) },
@@ -994,10 +945,10 @@ export function quotaProviders() { return D.quotas?.providers || []; }
 // An extra account's card is `claude@<label>`: a widget set to `claude` shows every Claude account, or it names one.
 export const quotaWanted = (want, id) => want.includes(id) || want.includes(String(id).split('@')[0]);
 // The default shared list. Ollama stays out of it: it is off until ticked (the agent's default list leaves it out too).
-export const ALL_PROVIDERS = ['claude', 'codex', 'antigravity', 'grok', 'vibe'];
+export const ALL_PROVIDERS = ['claude', 'codex', 'antigravity', 'grok'];
 /**
  * The providers a widget shows (#351): its own Providers list, or else the shared one in Settings › AI quotas ("Tracked
- * AI services"), which is all five by default. A widget without a list (new ones, and templates) follows the shared one.
+ * AI services"), which is all four by default. A widget without a list (new ones, and templates) follows the shared one.
  */
 export function providersFor(o = {}) {
   if (Array.isArray(o.providers)) return o.providers;
@@ -1419,7 +1370,6 @@ export const Q_STYLE = {
   cursor: { color: '#67e8f9', light: '#176473', logo: '◆' },
   grok: { color: '#f8fafc', light: '#333333', logo: '✶' },
   ollama: { color: '#a5b4fc', light: '#4338ca', logo: '◉' },
-  vibe: { color: '#9b59b6', light: '#6c3483', logo: '◇' },
 };
 
 export function fmtReset(ts) {
@@ -1452,49 +1402,28 @@ export const S_ORDER = { waiting: 0, failed: 1, busy: 2, shell: 3, completed: 4,
 export const prevStatus = new Map();
 export let workLoaded = false;
 let workBuddyBusyAt = new Map();
-const codexCompletedAt = new Map();
-let workStartedAt = 0;
 const validAgentTime = (ms) => Number.isFinite(ms) && ms > 0;
 
 /** Vibrates and shows a toast when a session finishes or starts waiting for input; the finish toast can be turned off. */
 export function notifyTransitions(sessions, changes = null) {
-  if (!workLoaded) workStartedAt = agentClock();
   let finished = 0;
   const nextBusyAt = new Map();
   for (const s of sessions) {
     const before = prevStatus.get(s.id);
-    let codexFinished = false;
-    const becameIdle = (before === 'busy' || before === 'shell') && s.status === 'idle';
-    if (s.tool === 'codex') {
-      // Older agents report the latest outcome and activity time only. Remember an
-      // announced completion so an agent update cannot announce it again.
-      const legacyFinish = s.codexCompletedAt == null && becameIdle && s.outcome === 'completed';
-      const at = s.codexCompletedAt ?? (legacyFinish ? s.since : null);
-      if (validAgentTime(at)) {
-        // A session can first appear after a short turn is already over.
-        const last = codexCompletedAt.get(s.id) ?? workStartedAt;
-        codexFinished = workLoaded && at > last;
-        if (!workLoaded || at > last) codexCompletedAt.set(s.id, at);
-      } else if (at === 0 && !codexCompletedAt.has(s.id)) {
-        codexCompletedAt.set(s.id, 0);
-      } else {
-        codexFinished = legacyFinish;
-      }
-    }
     if (s.tool === 'workbuddy' && s.id && s.status === 'busy') {
       // Keep the first busy frame's agent time, even if it is missing: later heartbeats can advance `since`.
       const at = workBuddyBusyAt.has(s.id) ? workBuddyBusyAt.get(s.id)
         : validAgentTime(s.turnStartedAt) ? s.turnStartedAt : s.since;
       nextBusyAt.set(s.id, at);
     }
-    if (workLoaded && (codexFinished || (s.tool !== 'codex' && becameIdle))) {
-      buzz('0,70,110,70');
-      if (cfg.display?.finishToast !== false) toast(t('panel.sessionFinished', { name: s.name }), 'ok', '', finishToastSeconds());
-      finished++;
-    } else if (workLoaded && before && before !== s.status) {
+    if (workLoaded && before && before !== s.status) {
       if (s.status === 'waiting') {
         buzz('0,90,90,90,90,160');
         toast(s.waitingFor || t('panel.needsInput'), 'err', s.name);
+      } else if (s.status === 'idle' && (before === 'busy' || before === 'shell')) {
+        buzz('0,70,110,70');
+        if (cfg.display?.finishToast !== false) toast(t('panel.sessionFinished', { name: s.name }), 'ok', '', finishToastSeconds());
+        finished++;
       }
       // WorkBuddy has no idle: its busy turn ends as completed, stopped or failed. A failed turn
       // reads as a failure (the error buzz and toast, shown like a waiting prompt even with the
@@ -1527,7 +1456,7 @@ export function notifyTransitions(sessions, changes = null) {
     prevStatus.set(s.id, s.status);
   }
   workBuddyBusyAt = nextBusyAt;
-  if (finished > 0 && cfg.display?.finishSound) playConfiguredSound('finish', cfg.display.finishSoundVolume ?? 70);
+  if (finished > 0 && cfg.display?.finishSound) chime(cfg.display.finishSoundVolume ?? 70, soundTone('finish'));
   workLoaded = true;
 }
 
@@ -1770,8 +1699,7 @@ export function handleNotify(d) {
   if ((typeof d.sound === 'boolean' ? d.sound : cfg.display?.notifySound === true) && !idle() && !nightOn
     && performance.now() - notifyChimeAt > 1500) {
     notifyChimeAt = performance.now();
-    const sentAt = notifyChimeAt;
-    playConfiguredSound('notify', cfg.display?.finishSoundVolume ?? 70, () => !idle() && notifyChimeAt === sentAt);
+    chime(cfg.display?.finishSoundVolume ?? 70, soundTone('notify'));
   }
   if (d.wake && nightOn) { wakeUntil = Date.now() + 30_000; setNight(false); }
   undim();
@@ -1860,7 +1788,7 @@ export function renderApproval() {
     lastTouch = Date.now();
     undim();
     // before the night screen wakes: chime() keeps quiet at night, like the finish sound
-    if (cfg.display?.approvalSound) playConfiguredSound('approval', cfg.display.finishSoundVolume ?? 70);
+    if (cfg.display?.approvalSound) chime(cfg.display.finishSoundVolume ?? 70, soundTone('approval'));
     if (nightOn) { wakeUntil = Date.now() + 60_000; setNight(false); }
     buzz('0,120,80,120,80,240');
     // A prompt whose answer is still in flight comes back locked: it can be shown again while its own post runs.
@@ -2224,7 +2152,7 @@ export function handleEvent(e) {
   else if (e.kind === 'reload') location.reload();
 }
 
-export const WIDGET_ICONS = { equalizer: '🎚️', phoneapps: '📱', camera: '📹', dictate: '🎙️', spectrum: '📶', 'app-console': '🎛️', discord: '💬', 'discord-bar': '🔊', 'discord-chat': '🗨️', 'discord-pings': '📣', steam: '👥', 'steam-activity': '🔔', slack: '💼', bambu: '🖨️', klipper: '🖨️', octoprint: '🖨️', websites: '🌐', trello: '🗂️', rules: '⚡', chargecare: '🔋', nextup: '⏭️', moon: '🌙', wordclock: '🔤', clock: '🕒', weather: '⛅', forecast: '🌦️', media: '🎵', clipboard: '📋', lyrics: '🎤', stat: '📈', gauge: '⏲️', chart: '📊', meters: '💾', gpu: '🎮', quotas: '✳️', sessions: '🤖', 'llama-swap': '🦙',
+export const WIDGET_ICONS = { equalizer: '🎚️', phoneapps: '📱', camera: '📹', dictate: '🎙️', spectrum: '📶', 'app-console': '🎛️', discord: '💬', 'discord-bar': '🔊', 'discord-chat': '🗨️', 'discord-pings': '📣', steam: '👥', 'steam-activity': '🔔', slack: '💼', bambu: '🖨️', klipper: '🖨️', octoprint: '🖨️', websites: '🌐', rules: '⚡', chargecare: '🔋', nextup: '⏭️', moon: '🌙', wordclock: '🔤', clock: '🕒', weather: '⛅', forecast: '🌦️', media: '🎵', clipboard: '📋', lyrics: '🎤', stat: '📈', gauge: '⏲️', chart: '📊', meters: '💾', gpu: '🎮', quotas: '✳️', sessions: '🤖', 'llama-swap': '🦙',
   github: '🐙', 'github-stars': '⭐', processes: '⚙️', shortcuts: '🎛️', button: '🔘', worldclock: '🌍', calendar: '📅', pomodoro: '🍅', focushistory: '📈', countdown: '⏳', note: '📝', command: '💻',
   push: '📡', mqtt: '🛰️', inbox: '📬', label: '🔤', analog: '🕰️', progress: '📆', stopwatch: '⏱️', timer: '⏲️', alarm: '⏰', counter: '🔢', pet: '💧', breathe: '🫁', quote: '💬',
   checklist: '✅', battery: '🔋', topprocs: '🔥', quotaring: '🎯', volume: '🔊', sun: '🌅', air: '🍃', 'prayer-times': '🕌', hackernews: '📰', hadash: '🏡', feeds: '🗞️', photos: '🖼️', exchange: '💱', crypto: '🪙', image: '🖼️', pcswitch: '🖥️', pagebuttons: '🧭', 'plex-queue': '🎛️', 'plex-playlists': '🎶', 'spotify-library': '🎶' };
@@ -2455,12 +2383,6 @@ const photoBg = new Map(); // page id -> { layer, front, inflight, nextAt, urls,
 function pageBgDim(pb) { return pb?.dim != null && Number.isFinite(+pb.dim) ? Math.max(0, Math.min(90, +pb.dim)) : 45; }
 // A photo background's blur, 0-20 px like the wallpaper's; anything else reads as none.
 function pageBgBlur(pb) { return Number.isFinite(+pb?.blur) ? Math.max(0, Math.min(20, +pb.blur)) : 0; }
-// The crop of a page's own picture or of the wallpaper: its place in percent (the middle when unset) and its zoom, 1-4. The picture grows
-// from that same place, so 0 and 100 stay the picture's edges at any zoom.
-function pictureCrop(pb) {
-  const num = (v, def, min, max) => v != null && Number.isFinite(+v) ? Math.max(min, Math.min(max, +v)) : def;
-  return { x: num(pb?.cropX, 50, 0, 100), y: num(pb?.cropY, 50, 0, 100), zoom: num(pb?.cropZoom, 100, 100, 400) / 100 };
-}
 
 // A page's own picture: one layer under the same shade as the slideshow. Its revision is in the address, so an
 // unchanged picture comes from the cache; a load that fails (the phone's Wi-Fi not up yet) is tried again, later each
@@ -2469,9 +2391,6 @@ function pagePicture(p) {
   const dim = pageBgDim(p.photoBg);
   const bg = h('div', 'page-bg');
   bg.style.setProperty('--pb-blur', `${pageBgBlur(p.photoBg)}px`);
-  const crop = pictureCrop(p.photoBg);
-  bg.style.setProperty('--pb-crop', `${crop.x}% ${crop.y}%`);
-  bg.style.setProperty('--pb-zoom', String(crop.zoom));
   const img = h('img', 'page-bg-img');
   img.alt = ''; img.decoding = 'async';
   const shade = h('div', 'page-bg-dim');
@@ -3923,9 +3842,6 @@ function applyWallpaper(w = {}) {
   const num = (v, def, max) => (Number.isFinite(+v) && v !== null && v !== '' ? Math.min(max, Math.max(0, +v)) : def);
   el.style.setProperty('--wp-dim', String(num(w.dim, 45, 90) / 100));
   el.style.setProperty('--wp-blur', `${num(w.blur, 0, 20)}px`);
-  const crop = pictureCrop(w);
-  el.style.setProperty('--wp-crop', `${crop.x}% ${crop.y}%`);
-  el.style.setProperty('--wp-zoom', String(crop.zoom));
   if (rev === wallpaperRev) {
     // back to the picture on screen while another was loading: that load is no longer wanted
     if (wallpaperWant != null) { wallpaperWant = null; clearTimeout(wallpaperRetry); wallpaperWait = 0; }
@@ -3934,7 +3850,7 @@ function applyWallpaper(w = {}) {
 
 function applyTheme() {
   const theme = cfg.display?.theme;
-  const name = ['amoled', 'midnight', 'warm', 'graphite', 'white', 'instrument', 'terminal', 'neumorphism'].includes(theme) ? theme : 'default';
+  const name = ['amoled', 'midnight', 'warm', 'graphite', 'white', 'instrument', 'terminal'].includes(theme) ? theme : 'default';
   document.body.dataset.theme = name;
   // on <html> too: theme-instrument.css sets its colours there, for everything under it (#1260)
   document.documentElement.dataset.theme = name;
@@ -4062,7 +3978,7 @@ export async function loadWork() {
 }
 
 export async function loadProcs() {
-  try { D.procs = await api('/procs?top=200'); emit('procs'); } catch (_) {}
+  try { D.procs = await api('/procs?top=150'); emit('procs'); } catch (_) {}
 }
 
 let pushRequest = 0, appliedPushRequest = 0;
@@ -4187,7 +4103,6 @@ export function applyState(s, replayGen = null) {
     }
   }
   emit('state');
-  window.dispatchEvent(new CustomEvent('phonebox-state', { detail: s }));
   return fresh || replayGen === evGen;
 }
 
@@ -4263,7 +4178,7 @@ export async function poll() {
 // ticks of 250 ms (N = 2 is a half-second on, a half-second off). It only moves while something that pulses is on screen
 // (every page is mounted, side by side, and a stack keeps its other cards in place at opacity 0, so being in the page is not enough), and the
 // tick above is skipped when the panel is not visible or the night screen is up.
-const PULSING = '.sess.busy, .sess.shell, .sess.waiting, .obs-pill.on, .w-onair.on, .dc-mic.on, .radio-card.is-playing, .ls-dot.on, .cam-live.on';
+const PULSING = '.sess.busy, .sess.shell, .sess.waiting, .obs-pill.on, .w-onair.on, .dc-mic.on, .radio-card.is-playing, .ls-dot.on';
 const pulseShown = (el) => { if (el.closest('.stack-item:not(.active)')) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && r.right > 0 && r.left < innerWidth && r.bottom > 0 && r.top < innerHeight; };
 let beatN = 0;
 export const E_INK_REFRESH_MS = 5000;

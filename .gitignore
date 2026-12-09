@@ -20,6 +20,8 @@ android/.kotlin/
 
 # Build output
 dist/
+www-legacy/
+tools/legacy-panel/node_modules/
 
 # iOS / Xcode: the project is generated from ios/PhoneBox/project.yml by XcodeGen
 ios/PhoneBox/PhoneBox.xcodeproj/
@@ -56,6 +58,8 @@ tools/ui-tests/test-results/
 
 *.log
 *.txt
-# Python bytecode
-__pycache__/
-*.pyc
+
+# Personal pages and custom configs
+personal/
+*-3pages.json
+phonebox-gaming-*.json

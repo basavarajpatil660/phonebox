@@ -69,15 +69,12 @@ body::before {
 }
 
 /* the wallpaper (Settings › Display): behind the pages, darkened by --wp-dim and blurred by --wp-blur; a blurred
-   picture reaches past the screen's edges so the blur does not fade them out. --wp-crop and --wp-zoom are its crop; the
-   zoom would enlarge the blur too, so the blur is divided by it */
+   picture reaches past the screen's edges so the blur does not fade them out */
 #wallpaper {
   position: fixed;
   inset: calc(-2 * var(--wp-blur, 0px));
-  background: var(--wp-crop, 50% 50%) / cover no-repeat;
-  transform: scale(var(--wp-zoom, 1));
-  transform-origin: var(--wp-crop, 50% 50%);
-  filter: blur(calc(var(--wp-blur, 0px) / var(--wp-zoom, 1)));
+  background: center / cover no-repeat;
+  filter: blur(var(--wp-blur, 0px));
   pointer-events: none;
 }
 #wallpaper::after { content: ""; position: absolute; inset: 0; background: rgba(0, 0, 0, var(--wp-dim, .45)); }
@@ -88,11 +85,9 @@ body.has-wallpaper::before { display: none; }
    widgets; the two layers crossfade like the Photo frame widget, and the grid paints above them */
 .page-bg { position: absolute; inset: 0; z-index: 0; overflow: hidden; }
 /* --pb-blur (0-20 px) softens the picture; the picture reaches past the page by twice the blur, like the wallpaper,
-   so the blurred edges stay out of sight (.page-bg clips them). --pb-crop and --pb-zoom are the crop of a page's own
-   picture; the zoom would enlarge the blur too, so the blur is divided by it */
+   so the blurred edges stay out of sight (.page-bg clips them) */
 .page-bg-img { position: absolute; inset: calc(-2 * var(--pb-blur, 0px)); width: calc(100% + 4 * var(--pb-blur, 0px)); height: calc(100% + 4 * var(--pb-blur, 0px));
-  object-fit: cover; object-position: var(--pb-crop, 50% 50%); transform: scale(var(--pb-zoom, 1)); transform-origin: var(--pb-crop, 50% 50%);
-  opacity: 0; transition: opacity 1s ease; filter: blur(calc(var(--pb-blur, 0px) / var(--pb-zoom, 1))); }
+  object-fit: cover; opacity: 0; transition: opacity 1s ease; filter: blur(var(--pb-blur, 0px)); }
 .page-bg-img.on { opacity: 1; }
 .page-bg-dim { position: absolute; inset: 0; background: rgba(0, 0, 0, var(--pb-dim, .45)); }
 .grid { position: relative; z-index: 1; }
@@ -145,8 +140,9 @@ button { font: inherit; color: inherit; background: none; border: 0; }
 .w {
   --tile-card: rgba(var(--card-rgb), calc(var(--card-alpha) * var(--tile-fill, 1)));
   position: relative; min-width: 0; min-height: 0; overflow: hidden; container-type: size;
+  contain: layout style;
 }
-.card { background: var(--tile-card, var(--card)); border: 1px solid var(--line); border-radius: clamp(10px, 7cqmin, 20px); }
+.card { background: var(--tile-card, var(--card)); border: 1px solid var(--line); border-radius: clamp(10px, 7cqmin, 20px); contain: layout style; }
 
 .w-title { display: flex; align-items: baseline; gap: 8px; font-size: 11px; letter-spacing: .12em; text-transform: uppercase; font-weight: 700; color: var(--c, var(--muted)); white-space: nowrap; overflow: hidden; }
 .w-sub { margin-inline-start: auto; font-size: 10.5px; letter-spacing: 0; text-transform: none; font-weight: 400; color: var(--dim); overflow: hidden; text-overflow: ellipsis; }
@@ -596,12 +592,6 @@ body.offline .w-media.phone-song .offline-msg { display: none; }
 .t-val small { font-size: clamp(10px, 14cqh, 15px); color: var(--muted); margin-left: 2px; }
 .t-sub { position: relative; font-size: clamp(9.5px, 13cqh, 13px); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 @container (max-height: 60px) { .w-stat .t-sub { display: none; } }
-@container (max-height: 60px) {
-  /* The RAM capacity line is the only place that shows the amount used. */
-  .stat-ram :is(.t-label, .t-val) { display: inline-block; line-height: 1; }
-  .stat-ram .t-label { margin-inline-end: 5px; }
-  .w-stat.stat-ram .t-sub { display: block; }
-}
 
 /* ---------- gauge (also pomodoro and pushed gauges) ---------- */
 .w-gauge, .w-pomodoro { display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 6px; gap: 1px; }
@@ -633,9 +623,6 @@ body.offline .w-media.phone-song .offline-msg { display: none; }
 .w-chart, .w-meters { padding: 9px 12px 0; display: flex; flex-direction: column; }
 .w-meters { padding-bottom: 10px; }
 .s-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
-.meters-gpu-picker { max-width: 42%; min-width: 74px; border: 1px solid var(--border); border-radius: 6px; padding: 2px 5px;
-  color: var(--muted); background: var(--card-bg, transparent); font: inherit; font-size: 10px; }
-.meters-gpu-picker[hidden] { display: none; }
 .s-label { font-size: 11px; letter-spacing: .14em; text-transform: uppercase; font-weight: 700; color: var(--c); white-space: nowrap; }
 .s-name { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .s-main { display: flex; align-items: baseline; gap: 3px; margin-top: 1px; min-width: 0; }
@@ -729,7 +716,7 @@ body.offline .w-media.phone-song .offline-msg { display: none; }
    second on a 120 Hz phone) for as long as it is on screen. main.js flips beat-2 .. beat-4 on <html> instead, from its 250 ms tick
    and only while something that pulses is shown, so the panel draws a frame only when a pulse changes. The beat has two
    steps, a little less smooth than a fade and far cheaper. */
-html.beat-3 .sess.busy .st, html.beat-4 .sess.shell .st, html.beat-2 .sess.waiting .st, html.beat-2 .ls-dot.on, html.beat-2 .cam-live.on .cam-dot { opacity: .35; }
+html.beat-3 .sess.busy .st, html.beat-4 .sess.shell .st, html.beat-2 .sess.waiting .st, html.beat-2 .ls-dot.on { opacity: .35; }
 .sess .tl { font-size: 12px; width: 14px; text-align: center; flex: 0 0 14px; }
 .sess .tl.claude { color: #d97757; }
 .sess .tl.codex { color: #e5e7eb; }
@@ -781,14 +768,6 @@ html.beat-3 .sess.busy .st, html.beat-4 .sess.shell .st, html.beat-2 .sess.waiti
 .session-detail-row strong { font-weight: 600; text-align: right; overflow-wrap: anywhere; }
 .session-note { margin: 12px 0 0; color: var(--dim); font-size: 11px; }
 .session-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); overflow: hidden; border: 1px solid var(--line); border-radius: 10px; }
-.cpu-detail-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.cpu-detail-grid .session-cell span { white-space: normal; }
-.cpu-cores-title { margin: 16px 0 6px; color: var(--muted); font-size: 12px; }
-.cpu-core-list { max-height: 42vh; overflow: auto; border: 1px solid var(--line); border-radius: 10px; }
-.cpu-core-row { display: grid; grid-template-columns: .6fr 1fr 1fr .7fr; gap: 6px; padding: 6px 8px; border-top: 1px solid var(--line); font-size: 11px; }
-.cpu-core-row:first-child { border-top: 0; }
-.cpu-core-row span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cpu-core-header { position: sticky; top: 0; background: #1b1f26; color: var(--muted); font-weight: 600; }
 .session-cell { min-width: 0; padding: 6px 9px; box-shadow: 0 0 0 .5px var(--line); }
 .session-cell span { display: block; color: var(--muted); font-size: 9px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .session-cell strong { display: block; margin-top: 1px; font-size: 12px; font-weight: 600; overflow-wrap: anywhere; }
@@ -1225,10 +1204,6 @@ html.beat-3 .sess.busy .st, html.beat-4 .sess.shell .st, html.beat-2 .sess.waiti
 .cam-img.on { visibility: visible; }
 .cam-note { position: absolute; top: 0; right: 0; bottom: 0; left: 0; display: flex; align-items: center; justify-content: center; text-align: center; padding: 12px; }
 .cam-note[hidden] { display: none; }
-/* the computer's screen is on show (#1131): a sign above the picture, never hidden by the caption */
-.cam-live { position: absolute; top: 6px; left: 8px; display: flex; align-items: center; gap: 6px; padding: 2px 8px; border-radius: 6px; background: rgba(0, 0, 0, .6); color: #fff; font-size: 12px; font-weight: 600; }
-.cam-live[hidden] { display: none; }
-.cam-dot { width: 8px; height: 8px; border-radius: 50%; background: #ef4444; box-shadow: 0 0 7px rgba(239, 68, 68, .8); }
 .cam-cap { position: absolute; left: 8px; bottom: 6px; padding: 2px 8px; border-radius: 6px; background: rgba(0, 0, 0, .55); color: #fff; font-size: 12px; max-width: calc(100% - 16px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pf-note { position: absolute; top: 0; right: 0; bottom: 0; left: 0; display: flex; align-items: center; justify-content: center; text-align: center; padding: 12px; }
 .html-frame { width: 100%; height: 100%; border: 0; display: block; background: transparent; }
@@ -1954,24 +1929,6 @@ html.beat-4 .w-onair.on .oa-sign { box-shadow: 0 0 34px rgba(239, 68, 68, .9); }
 /* a short tile: just the names and counts */
 @container (max-height: 90px) { .w-github-stars .gs-changes { display: none; } .w-github-stars .gs-list { gap: 2px; } }
 body[data-theme="white"] .gs-star { color: #8a5a00; }
-/* Task board: Trello cards, soonest due first; overdue in red, today in the accent colour */
-.w-trello { padding: 9px 12px; display: flex; flex-direction: column; gap: 4px; }
-.tb-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.tb-list { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 6px; overflow-y: auto; touch-action: pan-x pan-y; scrollbar-width: none; }
-.tb-list::-webkit-scrollbar { display: none; }
-.tb-row { flex: none; display: flex; align-items: center; gap: 8px; min-width: 0; font: inherit; font-size: 13px; color: inherit; text-align: start; background: none; border: 0; padding: 0; }
-button.tb-row { cursor: pointer; }
-.tb-labels { flex: none; display: flex; flex-direction: column; gap: 2px; width: 4px; align-self: stretch; justify-content: center; }
-.tb-label { width: 4px; min-height: 6px; flex: 1; max-height: 14px; border-radius: 2px; background: var(--dim); }
-.tb-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-.tb-name, .tb-where { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tb-where { font-size: 11px; color: var(--muted); }
-.tb-due { flex: none; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
-.tb-overdue .tb-due { color: var(--err); font-weight: 600; }
-.tb-today .tb-due { color: var(--accent); font-weight: 600; }
-.tb-done .tb-name { text-decoration: line-through; color: var(--muted); }
-.w-trello.tb-alert .w-sub { color: var(--err); font-weight: 600; }
-@container (max-height: 110px) { .w-trello .tb-where { display: none; } .w-trello .tb-list { gap: 3px; } }
 /* Website status: one row per site, a coloured dot, the name and the code or the response time */
 .w-websites { padding: 9px 12px; display: flex; flex-direction: column; gap: 4px; }
 .ws-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
@@ -2756,7 +2713,7 @@ body.e-ink :is(.status .dot, .sess .st, .obs-pill .obs-led, .ls-dot) {
   background: transparent;
   box-shadow: none;
 }
-body.e-ink :is(.status .dot.on, .obs-pill.on .obs-led, .ls-dot.on, .cam-live .cam-dot) {
+body.e-ink :is(.status .dot.on, .obs-pill.on .obs-led, .ls-dot.on) {
   background: var(--text);
   box-shadow: none;
 }

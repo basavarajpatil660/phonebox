@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Net;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.AspNetCore.ResponseCompression;
 using PhoneBox.Agent;
 
 var endpoint = AgentEndpoint.FromArgs(args);
@@ -56,6 +57,18 @@ var activeLanPort = lanCert is not null ? lanCfg.Port : (int?)null;
 var usbCert = lanCert ?? Lan.Certificate(configDir);
 var usb = new UsbLink(UsbLink.FreeLoopbackPort(), Lan.Fingerprint(usbCert));
 
+// Kiosk: the legacy panel over plain HTTP for tablets whose browser cannot use the pinned TLS listener.
+// The token is checked by RequestGate before any kiosk file or API path is served; /api/kiosk on the
+// local port shows the exact URL. A port another listener owns is refused instead of stopping the agent.
+const string KioskCookie = "phonebox_kiosk";
+var kioskPort = KioskPortFromEnv();
+var kioskPortProblem =
+    kioskPort == Port || kioskPort == usb.Port || (lanCert is not null && kioskPort == lanCfg.Port) ? "in-use"
+    : Lan.PortProblem(kioskPort);
+var activeKioskPort = kioskPortProblem is null ? kioskPort : (int?)null;
+var kioskRoot = FindKioskRoot();
+var kioskToken = KioskToken(configStore.Get());
+
 var builder = WebApplication.CreateBuilder(new WebApplicationOptions
 {
     Args = args,
@@ -71,6 +84,8 @@ builder.WebHost.ConfigureKestrel(k =>
     k.Listen(IPAddress.Loopback, usb.Port, l => l.UseHttps(usbCert));
     // Wi-Fi / Tailscale: HTTPS with a pinned self-signed certificate, token required (see Lan.cs).
     if (lanCert is not null) k.Listen(IPAddress.Any, lanCfg.Port, l => l.UseHttps(lanCert));
+    // Legacy kiosk: plain HTTP on every interface, token required (see RequestGate and /kiosk).
+    if (activeKioskPort is { } kioskListenPort) k.Listen(IPAddress.Any, kioskListenPort);
 });
 builder.Logging.ClearProviders();
 builder.Logging.AddFilter("Microsoft", LogLevel.Warning);
@@ -84,7 +99,6 @@ builder.Services.AddSingleton(usb);
 builder.Services.AddSingleton<AudioControl>();
 builder.Services.AddSingleton<AppCatalog>();
 builder.Services.AddSingleton(_ => new ShortcutIconUploads(Path.Combine(configDir, "icons")));
-builder.Services.AddSingleton(_ => new SoundUploads(Path.Combine(configDir, "sounds")));
 builder.Services.AddSingleton(_ => new WallpaperStore(configDir));
 builder.Services.AddSingleton(_ => new PagePictures(Path.Combine(configDir, "page-pictures")));
 builder.Services.AddSingleton<PairingCodes>();
@@ -128,7 +142,6 @@ if (OperatingSystem.IsLinux()) builder.Services.AddHostedService<SessionEnvironm
 #endif
 builder.Services.AddSingleton<CommandRunner>();
 builder.Services.AddSingleton<ApprovalStore>();
-builder.Services.AddSingleton<CopilotApprovals>();
 builder.Services.AddSingleton<HomeAssistant>();
 builder.Services.AddSingleton<AppConsole>();
 builder.Services.AddSingleton<Dictation>();
@@ -163,7 +176,6 @@ AddMonitor<GitHubStars>(builder.Services);
 AddMonitor<BambuMonitor>(builder.Services);
 AddMonitor<OctoPrintMonitor>(builder.Services);
 AddMonitor<WebsiteMonitor>(builder.Services);
-AddMonitor<TrelloMonitor>(builder.Services);
 builder.Services.AddSingleton<SteamLibrary>();
 // covers from the Steam store for the games found outside Steam: asked only while a widget's option is on (checked per request)
 builder.Services.AddSingleton(sp => new GameCovers(sp.GetRequiredService<ILogger<GameCovers>>(),
@@ -179,15 +191,16 @@ builder.Services.AddHostedService<Tray>();
 // #1008: names a background service that failed and stopped the host, for the exit code below
 builder.Services.AddSingleton(sp => new HostFailure(() => sp.GetServices<IHostedService>(), sp.GetRequiredService<ILogger<HostFailure>>()));
 builder.Services.AddHostedService(sp => sp.GetRequiredService<HostFailure>());
+// Gzip/Brotli for the kiosk bundle and API responses over the tablet's slow Wi-Fi link.
+builder.Services.AddResponseCompression(options => { options.EnableForHttps = true; });
 
 var app = builder.Build();
-
-// Spectrum bars in Now playing mode follow the shown player's own sound (ControlDeck maps it to its processes)
+// Compress the kiosk bundle and API responses over the tablet's slow Wi-Fi link.
+app.UseWhen(ctx => ctx.Request.Path.StartsWithSegments("/kiosk") || ctx.Request.Path.StartsWithSegments("/agent/api"), appBuilder =>
 {
-    var spectrumDeck = app.Services.GetRequiredService<ControlDeck>();
-    var spectrumMedia = app.Services.GetRequiredService<MediaMonitor>();
-    app.Services.GetRequiredService<SpectrumAnalyzer>().PlayerPids = () => spectrumDeck.ShownPlayerPids(spectrumMedia.Peek());
-}
+    appBuilder.UseResponseCompression();
+});
+
 // #710: a local port another program holds, or one Windows reserves, stopped the agent as it started, silently, and the
 // background services' cancellations buried the reason in the log. Checked before anything starts, so the reason is the only line.
 var portProblem = Lan.PortProblem(Port, IPAddress.Loopback);
@@ -247,6 +260,74 @@ app.MapGet("/api/controls/radio-logo", async (string? id, ControlDeck deck, Http
 app.MapGet("/api/controls/spotify/state", async (SpotifyControl spotify, CancellationToken ct) => Results.Json(await spotify.Snapshot(ct)));
 app.MapGet("/api/controls/spotify/library", async (string? view, string? id, int? page, SpotifyControl spotify, CancellationToken ct) =>
     Results.Json(await spotify.Library(view, id, page ?? 0, ct)));
+
+KioskBatteryState? latestKioskBattery = null;
+var kioskBatteryLock = new object();
+string? lastChargeHookState = null;
+
+app.MapGet("/api/kiosk-battery", () =>
+{
+    lock (kioskBatteryLock)
+    {
+        return latestKioskBattery is null ? Results.NoContent() : Results.Json(latestKioskBattery);
+    }
+});
+
+app.MapPost("/api/kiosk-battery", (KioskBatteryReport report, ILogger<Program> log) =>
+{
+    var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    var state = new KioskBatteryState(report.Level, report.Charging, report.Limit, nowMs);
+    string? cmdToRun = null;
+    string? hookLabel = null;
+    lock (kioskBatteryLock)
+    {
+        latestKioskBattery = state;
+        if (report.Level >= 85 && lastChargeHookState != "off")
+        {
+            cmdToRun = Environment.GetEnvironmentVariable("PHONEBOX_CHARGE_OFF_CMD");
+            if (!string.IsNullOrWhiteSpace(cmdToRun))
+            {
+                lastChargeHookState = "off";
+                hookLabel = "off";
+            }
+        }
+        else if (report.Level is >= 0 and <= 50 && lastChargeHookState != "on")
+        {
+            cmdToRun = Environment.GetEnvironmentVariable("PHONEBOX_CHARGE_ON_CMD");
+            if (!string.IsNullOrWhiteSpace(cmdToRun))
+            {
+                lastChargeHookState = "on";
+                hookLabel = "on";
+            }
+        }
+    }
+    if (!string.IsNullOrWhiteSpace(cmdToRun))
+    {
+        var cmd = cmdToRun;
+        var label = hookLabel;
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var isWin = OperatingSystem.IsWindows();
+                var psi = new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = isWin ? "cmd.exe" : "/bin/sh",
+                    Arguments = isWin ? $"/c {cmd}" : $"-c \"{cmd.Replace("\"", "\\\"")}\"",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                };
+                System.Diagnostics.Process.Start(psi);
+                log.LogInformation("Kiosk battery {Level}% triggered charge-{Label} hook", report.Level, label);
+            }
+            catch (Exception ex)
+            {
+                log.LogWarning(ex, "Kiosk battery charge-{Label} hook failed", label);
+            }
+        });
+    }
+    return Results.Ok(state);
+});
 app.MapPost("/api/controls/spotify/action/{action}", async (string action, string? id, string? playlist, SpotifyControl spotify, ControlDeck deck, CancellationToken ct) =>
 {
     var res = action is "play-queued" or "playlist" or "play-playlist" or "play-track"
@@ -311,7 +392,11 @@ app.MapPost("/api/controls/radio-directory/check", async (HttpRequest req, Cance
 // path the phone uses; on the local port that is simply /api/... Routing runs after this, so it sees the new path.
 app.Use((ctx, next) =>
 {
-    if (ctx.Connection.LocalPort == Port && ctx.Request.Path.StartsWithSegments("/agent/api", out var rest))
+    // The kiosk's bundle is the same panel code, so it calls /agent/api too. Its port is accepted here
+    // as well; RequestGate still decides whether the token and the path are allowed.
+    var panelPort = ctx.Connection.LocalPort == Port
+        || (activeKioskPort is { } kiosk && ctx.Connection.LocalPort == kiosk);
+    if (panelPort && ctx.Request.Path.StartsWithSegments("/agent/api", out var rest))
         ctx.Request.Path = "/api" + rest;
     return next(ctx);
 });
@@ -342,7 +427,9 @@ app.MapGet("/api/latency", () => Results.Json(timings.Summary()));
 var gate = new RequestGate(Port, SameOrigins, usb, activeLanPort, configStore,
     ctx => ctx.Request.Method == "GET" && ctx.Request.Path == "/api/controls/spotify/callback"
         && app.Services.GetRequiredService<SpotifyControl>().HasPendingState(ctx.Request.Query["state"]),
-    app.Logger);
+    app.Logger,
+    activeKioskPort,
+    ctx => KioskAuthorized(ctx, kioskToken));
 app.UseWebSockets();
 app.UseRouting();
 app.Use(gate.InvokeAsync);
@@ -460,6 +547,50 @@ app.MapGet("/panel/{*file}", (string? file, HttpRequest req) =>
     if (PanelFiles.ContentType(file) is not { } type) return Results.NotFound();
     return AppPaths.Resource("www/" + file) is { } s ? Results.Stream(s, type) : Results.NotFound();
 });
+// Legacy kiosk: the generated www-legacy bundle from tools/legacy-panel, over plain HTTP and token-gated.
+// index.html is served for /kiosk/, and ?token= becomes an HttpOnly cookie so the panel's fetches and SSE
+// do not need to carry the secret in every URL.
+app.MapGet("/kiosk/{*file}", (string? file, HttpRequest req, HttpResponse res) =>
+{
+    if (req.Query["token"].ToString() is { Length: > 0 } token && KioskMatches(token, kioskToken))
+        res.Cookies.Append(KioskCookie, token, new CookieOptions
+        {
+            HttpOnly = true,
+            SameSite = SameSiteMode.Lax,
+            Path = "/",
+            MaxAge = TimeSpan.FromDays(30),
+            Secure = false, // the kiosk is deliberately plain HTTP for Android 4.x browsers
+        });
+    if (string.IsNullOrEmpty(file) && !req.Path.Value!.EndsWith('/')) return Results.Redirect("/kiosk/" + req.QueryString);
+    file = string.IsNullOrEmpty(file) ? "index.html" : file;
+    if (PanelFiles.ContentType(file) is not { } type) return Results.NotFound();
+    if (kioskRoot is null)
+        return Results.Text("www-legacy is not built. Run tools/legacy-panel/npm run build, then restart the agent.",
+            "text/plain; charset=utf-8", statusCode: StatusCodes.Status503ServiceUnavailable);
+    var full = Path.GetFullPath(Path.Combine(kioskRoot, file));
+    var relative = Path.GetRelativePath(kioskRoot, full);
+    if (relative.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(relative) || !File.Exists(full))
+        return Results.NotFound();
+    // index.html must never be cached: the tablet always fetches the latest panel. JS/CSS use no-cache so Firefox 68
+    // always revalidates and picks up new builds immediately without manual cache wipes.
+    var isIndex = string.Equals(file, "index.html", StringComparison.OrdinalIgnoreCase);
+    if (isIndex) res.Headers.CacheControl = "no-store";
+    else if (file.EndsWith(".js", StringComparison.OrdinalIgnoreCase) || file.EndsWith(".css", StringComparison.OrdinalIgnoreCase))
+        res.Headers.CacheControl = "no-cache";
+    return Results.File(full, type);
+});
+// The token and address to open on the tablet. Local only: it is not on Lan.AllowedOverLan, and the
+// RequestGate's loopback branch refuses every other interface.
+app.MapGet("/api/kiosk", () => Results.Json(new
+{
+    enabled = activeKioskPort is not null,
+    port = activeKioskPort,
+    token = kioskToken,
+    problem = kioskPortProblem,
+    urls = activeKioskPort is { } p
+        ? Lan.Addresses().Select(h => $"http://{h}:{p}/kiosk?token={Uri.EscapeDataString(kioskToken)}").ToArray()
+        : [],
+}));
 app.MapGet("/favicon.ico", () => AppPaths.Resource("phonebox.ico") is { } s ? Results.Stream(s, "image/x-icon") : Results.NotFound());
 
 // The version lets the settings page save only over what it loaded (X-Config-Version, see ConfigStore.Save).
@@ -476,7 +607,6 @@ app.MapGet("/api/settings", (HttpRequest req, ConfigStore cfg, HttpResponse res)
     KlipperConfig.Redact(settings); // and each Klipper printer's API key: "apiKeySet" instead
     BambuConfig.Redact(settings); // and each Bambu printer's access code: "accessCodeSet" instead
     OctoPrintConfig.Redact(settings); // and each OctoPrint printer's API key: "apiKeySet" instead
-    TrelloConfig.Redact(settings); // and the Trello key and token: "keySet" and "tokenSet" instead
     res.Headers["X-Config-Version"] = cfg.Version.ToString();
     return Results.Text(settings.ToJsonString(ConfigStore.WriteOpts), "application/json; charset=utf-8");
 });
@@ -708,16 +838,9 @@ app.MapPost("/api/notify", async (HttpRequest req, PushStore push) =>
     return Results.Json(push.Emit("notify", payload));
 });
 
-// ?countdown=0 switches at once; otherwise the phone counts down like for a rule. ?device=<id>, once per phone, switches
-// only those phones (Open on phone in the settings, #1320); without it every phone switches.
-app.MapPost("/api/goto/{page}", (string page, int? countdown, HttpRequest req, PushStore push) =>
-{
-    var count = countdown is { } c ? Math.Clamp(c, 0, 30) : (int?)null;
-    var devices = PanelEvent.DeviceIds(req.Query["device"]);
-    return Results.Json(push.Emit("goto", devices is null
-        ? JsonSerializer.SerializeToElement(new { page, countdown = count })
-        : JsonSerializer.SerializeToElement(new { page, countdown = count, devices })));
-});
+// ?countdown=0 switches at once; otherwise the phone counts down like for a rule.
+app.MapPost("/api/goto/{page}", (string page, int? countdown, PushStore push) =>
+    Results.Json(push.Emit("goto", JsonSerializer.SerializeToElement(new { page, countdown = countdown is { } c ? Math.Clamp(c, 0, 30) : (int?)null }))));
 
 // "next" and "prev" are relative: only the phone knows which page it shows, and it clamps at the edges (#616).
 // The payload carries a "step" field, not a "page": a page id called "next" must keep meaning that page.
@@ -731,7 +854,7 @@ app.MapPost("/api/refresh", (bool? reload, PushStore push) =>
 });
 
 // ---------------------------------------------------------------- phone panel API
-object State(IServiceProvider sp, long? ev, bool includeAndroid = true, string? device = null)
+object State(IServiceProvider sp, long? ev, bool includeAndroid = true)
 {
     var upd = sp.GetRequiredService<UpdateService>();
     var push = sp.GetRequiredService<PushStore>();
@@ -744,7 +867,7 @@ object State(IServiceProvider sp, long? ev, bool includeAndroid = true, string? 
         cfgVersion = sp.GetRequiredService<ConfigStore>().Version.ToString(),
         pushVersion = push.Version,
         evSeq = push.Seq,
-        events = ev is { } since ? push.Since(since).Where(e => e.Reaches(device)).ToList() : [],
+        events = ev is { } since ? push.Since(since) : [],
         pc = sp.GetRequiredService<SystemMonitor>().Snapshot(),
         // the last reading only: a widget that shows the media asks for fresh ones through GET /api/media (#523)
         media = sp.GetRequiredService<ControlDeck>().EffectiveMedia(sp.GetRequiredService<MediaMonitor>().Peek()),
@@ -794,15 +917,9 @@ app.MapGet("/api/photos/{id}/name", (string id, string? widget, HttpRequest req,
 // Camera widget: the latest picture of the camera a widget shows, as a JPEG. Pulling a camera starts with these requests
 // and stops a few seconds after the last one; without a fresh picture the answer is a state, never an older picture.
 // "fresh" is read as text, not bound as a bool: a value the bool binder can't parse ("1") would answer 400 instead
-app.MapGet("/api/camera", (string? widget, string? fresh, string? screen, HttpRequest req, HttpResponse res, CameraFeeds cameras) =>
+app.MapGet("/api/camera", (string? widget, string? fresh, HttpRequest req, HttpResponse res, CameraFeeds cameras) =>
 {
-    // the screen goes over Wi-Fi only when allowed (#1131): the port says the route, and on the adb tunnel the phone's own
-    // key says whether it is on a cable or on Wireless debugging. An iPhone's USB link arrives on the Wi-Fi port
-    // (IosUsbBridge), so it counts as Wi-Fi here, the stricter side
-    var port = req.HttpContext.Connection.LocalPort;
-    var route = CameraFeeds.RouteOf(port, usb.Port, Port, port == usb.Port ? usb.SerialsOf(req.Headers.Authorization) : []);
-    // "screen=1": the panel shows the Screen sign over this camera's pictures, so it may be sent the screen (and only then)
-    var (status, jpeg, state) = cameras.Frame(req.Headers["X-PhoneBox-Device"].ToString(), widget, fresh is "true" or "1", route, screenSign: screen is "1");
+    var (status, jpeg, state) = cameras.Frame(req.Headers["X-PhoneBox-Device"].ToString(), widget, fresh is "true" or "1");
     res.Headers.CacheControl = "no-store";
     res.Headers["X-Content-Type-Options"] = "nosniff";
     if (status == 204) return Results.NoContent(); // no newer picture than the one this widget has
@@ -877,16 +994,6 @@ app.MapGet("/api/websites", (WebsiteMonitor sites, ConfigStore cfg) =>
     var w = cfg.Get().Websites; // one read: the switch and the sites come from the same save
     return Results.Json(new { enabled = w.Enabled, sites = sites.Snapshot(w) });
 });
-// Task board: the cached Trello cards only (a phone request never calls Trello). The key and token stay on the computer.
-app.MapGet("/api/trello", (TrelloMonitor trello, ConfigStore cfg, HttpResponse res) =>
-{
-    res.Headers.CacheControl = "no-store";
-    var current = cfg.Get();
-    return Results.Json(new { enabled = current.Trello.Enabled, canOpen = TrelloMonitor.OpenAllowed(current), snapshot = trello.Snapshot() });
-});
-// Opens a card on this computer by its id, with the link the agent read for it (only with the asking widget's own option on).
-app.MapPost("/api/trello/open", (string? id, string? page, string? widget, TrelloMonitor trello) =>
-    trello.Open(id, page, widget) is { } error ? Results.BadRequest(new { error }) : Results.Ok(new { ok = true }));
 app.MapPost("/api/websites/test", async (WebsiteSite body, CancellationToken ct) =>
     Results.Json(await WebsiteMonitor.TestAsync(body, ct)));
 app.MapPost("/api/mqtt/test", async (MqttConfig body, ConfigStore cfg, CancellationToken ct) =>
@@ -1143,7 +1250,7 @@ app.MapPost("/api/rules/pause", (int? minutes, RuleEngine rules) =>
 });
 
 app.MapGet("/api/state", (long? ev, HttpContext ctx) =>
-    Results.Json(State(ctx.RequestServices, ev, !RequestGate.IsIosApp(ctx.Request.Headers), ctx.Request.Headers["X-PhoneBox-Device"].ToString())));
+    Results.Json(State(ctx.RequestServices, ev, !RequestGate.IsIosApp(ctx.Request.Headers))));
 
 // Live stream (server-sent events) for the phone: "state" every second, "event" as soon as one happens, "work" when it
 // changes. The Android shell keeps one connection open instead of polling; the panel falls back to polling without it.
@@ -1159,7 +1266,6 @@ app.MapGet("/api/stream", async (HttpContext ctx, PushStore push, SessionMonitor
     using var linked = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted, life.ApplicationStopping);
     var ct = linked.Token;
     var isPhone = ctx.Request.Headers.ContainsKey("X-PhoneBox-App");
-    var device = ctx.Request.Headers["X-PhoneBox-Device"].ToString();
     var frames = RequestGate.IsIosApp(ctx.Request.Headers) ? iosStateFrames : stateFrames;
     var via = ctx.Connection.LocalPort == usb.Port ? "USB" : ctx.Connection.LocalPort == Port ? "local" : "Wi-Fi";
     log.LogInformation("live stream opened ({Who}, {Via})", isPhone ? "phone" : "other client", via);
@@ -1188,7 +1294,7 @@ app.MapGet("/api/stream", async (HttpContext ctx, PushStore push, SessionMonitor
         var tick = 0;
         while (!ct.IsCancellationRequested)
         {
-            foreach (var e in push.Since(seq)) { if (e.Reaches(device)) await Send("event", e); seq = e.Seq; }
+            foreach (var e in push.Since(seq)) { await Send("event", e); seq = e.Seq; }
             var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             var tickDue = now >= next;
             var pokeDue = Volatile.Read(ref poked) == 1 && now - lastState >= 100;
@@ -1351,19 +1457,6 @@ app.MapGet("/api/workbuddy/always", () => WorkBuddyAlways.ForSettings() is { } l
 app.MapDelete("/api/workbuddy/always", (string? key) => WorkBuddyAlways.ForgetFromSettings(key)
     ? Results.Ok() : Results.StatusCode(StatusCodes.Status500InternalServerError));
 
-// GitHub Copilot CLI remote approval: the bridge registers a permissionRequest, polls it and may cancel it. These are webhook
-// paths (the webhook key reaches them over the Wi-Fi port); the decision itself only comes from the phone, below.
-app.MapPost(CopilotApprovals.Endpoint, async (HttpRequest req, CopilotApprovals copilot) =>
-{
-    if (await CopilotApprovals.ReadBody(req) is not { } body) return Results.BadRequest(new { error = "the body must be JSON of at most 64 KB" });
-    var (status, result) = copilot.Create(body);
-    return Results.Json(result, statusCode: status);
-});
-app.MapGet(CopilotApprovals.Endpoint + "/history", (CopilotApprovals copilot) => Results.Json(new { items = copilot.History() }));
-app.MapGet(CopilotApprovals.Endpoint + "/{id}", (string id, string? session, CopilotApprovals copilot) =>
-    copilot.Get(id, session) is { } state ? Results.Json(state) : Results.NotFound());
-app.MapDelete(CopilotApprovals.Endpoint + "/{id}", (string id, string? session, CopilotApprovals copilot) =>
-    copilot.Cancel(id, session) ? Results.Ok() : Results.NotFound());
 // Pi and Gentle Shell approve through a Pi extension PhoneBox writes into the agent's extensions folder: a tool call
 // that changes something waits for the phone, and only a Deny blocks it (no phone, no answer or PhoneBox closed leaves
 // the call alone, so the extension can stop a tool but never run one).
@@ -1411,7 +1504,7 @@ app.MapGet("/api/spectrum", (SpectrumAnalyzer spectrum) =>
 app.MapGet("/api/widget/{page}/{widget}", (string page, string widget, bool? force, CommandRunner runner) =>
     runner.Get(page, widget, force == true) is { } r ? Results.Json(r) : Results.NotFound());
 
-app.MapGet("/api/config", (ConfigStore cfg, HttpRequest req, ShortcutIconUploads icons, SoundUploads sounds, WallpaperStore wallpaper, PagePictures pagePictures) =>
+app.MapGet("/api/config", (ConfigStore cfg, HttpRequest req, ShortcutIconUploads icons, WallpaperStore wallpaper, PagePictures pagePictures) =>
 {
     var settings = cfg.Get();
     var standby = req.HttpContext.Connection.LocalPort == usb.Port && usb.MatchesPhone(settings.DeviceSerial, req.Headers.Authorization);
@@ -1420,7 +1513,7 @@ app.MapGet("/api/config", (ConfigStore cfg, HttpRequest req, ShortcutIconUploads
         version = cfg.Version.ToString(),
         config = settings.ToPublic(req.Headers["X-PhoneBox-Device"].ToString(),
             s => icons.Revision(s.Id) is { } up ? (up, true) : (ShortcutIcons.Revision(s), false), wallpaper.Revision(), standby,
-            pagePicture: pagePictures.Revision, soundRev: sounds.Revision)
+            pagePicture: pagePictures.Revision)
     });
 });
 
@@ -1577,11 +1670,7 @@ app.MapGet("/api/proxy", (string? url, CancellationToken ct) => WidgetFeedProxy.
 app.MapGet("/api/procs", (ProcessMonitor procs, int? top) =>
 {
     var all = procs.Snapshot();
-    var limit = Math.Clamp(top ?? 40, 1, 200);
-    var groups = all.Count <= limit
-        ? all
-        : all.Take(limit).Concat(all.OrderByDescending(g => g.MemMb).Take(Math.Min(limit, 50))).DistinctBy(g => g.Name).ToList();
-    return Results.Json(new { total = all.Sum(g => g.Count), groupCount = all.Count, groups });
+    return Results.Json(new { total = all.Sum(g => g.Count), groupCount = all.Count, groups = all.Take(Math.Clamp(top ?? 40, 1, 200)) });
 });
 
 app.MapGet("/api/procs/icon", (string name, ProcessMonitor procs) =>
@@ -1651,28 +1740,6 @@ app.MapDelete("/api/settings/shortcut-icon", (string id, HttpRequest req, Config
     }
 });
 
-// Custom notification sound for a fixed kind (finish | approval | notify), served to the phone with ?v=<revision>.
-app.MapGet("/api/sound/{kind}", (string kind, string? v, SoundUploads sounds, HttpResponse res) =>
-    SoundFile(sounds, res, kind, v));
-
-// Uploads a custom notification sound (MP3, WAV or OGG, 512 KB max); local-only under /api/settings.
-app.MapPost("/api/settings/sound", (string kind, HttpRequest req, ConfigStore cfg, SoundUploads sounds) =>
-    UploadSoundAsync(kind, req.Headers["X-Config-Version"], req.Body, req.ContentType, cfg, sounds));
-
-// Removes a custom notification sound so the panel reverts to the selected built-in tone.
-app.MapDelete("/api/settings/sound", (string kind, HttpRequest req, ConfigStore cfg, SoundUploads sounds) =>
-{
-    if (!SoundUploads.IsValidKind(kind)) return Results.NotFound();
-    lock (IconCommit)
-    {
-        if (cfg.VersionConflict(req.Headers["X-Config-Version"])) return Results.Json(new { error = ConfigStore.Conflict }, statusCode: StatusCodes.Status409Conflict);
-        if (!sounds.Remove(kind))
-            return Results.Json(new { error = "Could not remove the custom sound. Check that the file is writable and try again." }, statusCode: StatusCodes.Status409Conflict);
-        cfg.Touch();
-        return Results.Ok(new { version = cfg.VersionText });
-    }
-});
-
 app.Lifetime.ApplicationStarted.Register(() =>
     app.Logger.LogInformation("PhoneBox agent {Version} ready on http://127.0.0.1:{Port}, phone USB port {UsbPort} (config: {Path})",
         AppPaths.Version, Port, usb.Port, configPath));
@@ -1682,6 +1749,17 @@ if (lanPortProblem is not null)
         lanCfg.Port, lanPortProblem,
         OperatingSystem.IsWindows() && lanPortProblem == "reserved"
             ? "; `netsh interface ipv4 show excludedportrange protocol=tcp` lists the ports Windows reserves" : ""));
+if (activeKioskPort is { } kioskReady)
+    app.Lifetime.ApplicationStarted.Register(() => app.Logger.LogInformation(
+        "Legacy kiosk on http://0.0.0.0:{KioskPort}/kiosk (token required; GET /api/kiosk on the local port gives the URL)",
+        kioskReady));
+if (kioskPortProblem is not null)
+    app.Lifetime.ApplicationStarted.Register(() => app.Logger.LogWarning(
+        "Legacy kiosk is off: port {KioskPort} could not be opened ({Problem}). Set PHONEBOX_KIOSK_PORT to another port",
+        kioskPort, kioskPortProblem));
+if (kioskRoot is null)
+    app.Lifetime.ApplicationStarted.Register(() => app.Logger.LogWarning(
+        "Legacy kiosk files not found: run `npm run build` in tools/legacy-panel or set PHONEBOX_KIOSK_DIR"));
 
 // #1008: a background service that failed stopped the host and the agent exited with 0, so launchd and systemd left it
 // down. HostFailure notes the failed services (and names them in the log) as the host begins stopping; the exit code
@@ -1706,6 +1784,65 @@ if (AppRestart.Requested && (AppRestart.Executable ?? Environment.ProcessPath) i
     else System.Diagnostics.Process.Start(AppRestart.StartInfo(exe, args));
 }
 Environment.ExitCode = HostFailure.ExitCodeFor(restartUnderServiceManager, hostFailure.Failures.Count > 0);
+
+/// <summary>The kiosk listener's port: PHONEBOX_KIOSK_PORT, or 8767. Ports below 1024 need elevation, so they are ignored.</summary>
+static int KioskPortFromEnv()
+{
+    const int fallback = 8767;
+    return int.TryParse(Environment.GetEnvironmentVariable("PHONEBOX_KIOSK_PORT"), NumberStyles.Integer,
+        CultureInfo.InvariantCulture, out var port) && port is >= 1024 and <= 65535 ? port : fallback;
+}
+
+/// <summary>
+/// The built www-legacy folder: PHONEBOX_KIOSK_DIR when set, otherwise next to the executable (publish copies it
+/// there) or up from bin/ in a source checkout. Null makes /kiosk explain how to build it.
+/// </summary>
+static string? FindKioskRoot()
+{
+    if (Environment.GetEnvironmentVariable("PHONEBOX_KIOSK_DIR") is { Length: > 0 } configured)
+    {
+        // An explicit directory is authoritative: a typo must not silently serve a stale bundle from elsewhere.
+        try
+        {
+            var full = Path.GetFullPath(configured);
+            return File.Exists(Path.Combine(full, "index.html")) ? full : null;
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return null;
+        }
+    }
+    for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
+    {
+        var candidate = Path.Combine(dir.FullName, "www-legacy");
+        if (File.Exists(Path.Combine(candidate, "index.html"))) return candidate;
+    }
+    return null;
+}
+
+/// <summary>The kiosk token: PHONEBOX_KIOSK_TOKEN when set, otherwise the agent's generated Wi-Fi token.</summary>
+static string KioskToken(AgentConfig cfg) =>
+    Environment.GetEnvironmentVariable("PHONEBOX_KIOSK_TOKEN") is { Length: > 0 } configured
+        ? configured
+        : cfg.Lan.Token ?? "";
+
+static bool KioskMatches(string? given, string token) =>
+    !string.IsNullOrEmpty(given) && !string.IsNullOrEmpty(token) && Lan.MatchesQuery(given, token);
+
+/// <summary>True when a kiosk-port request carries the token in the query, the HttpOnly cookie or a bearer header.</summary>
+static bool KioskAuthorized(HttpContext ctx, string token)
+{
+    // Same-origin only: a foreign page must not spend the kiosk cookie. Same-origin fetches and WebSocket handshakes
+    // carry an Origin that matches Host; a top-level navigation (the saved URL) carries none.
+    if (ctx.Request.Headers.Origin.ToString() is { Length: > 0 } origin
+        && !string.Equals(origin, $"{ctx.Request.Scheme}://{ctx.Request.Host}", StringComparison.OrdinalIgnoreCase))
+        return false;
+    var given = ctx.Request.Query["token"].ToString();
+    if (given.Length == 0) given = ctx.Request.Cookies["phonebox_kiosk"] ?? "";
+    if (given.Length == 0 && ctx.Request.Headers.Authorization.ToString() is { Length: > 0 } auth)
+        given = auth.StartsWith("Bearer ", StringComparison.Ordinal) ? auth[7..] : auth;
+    return KioskMatches(given, token);
+}
 
 static void AddMonitor<T>(IServiceCollection s) where T : class, IHostedService
 {
@@ -1803,32 +1940,6 @@ public partial class Program
             }
             cfg.Touch();
             return Results.Ok(new { version = cfg.VersionText });
-        }
-    }
-
-    internal static IResult SoundFile(SoundUploads sounds, HttpResponse res, string kind, string? v)
-    {
-        if (!SoundUploads.IsValidKind(kind)) return Results.NotFound();
-        if (sounds.Read(kind) is not { } found) return Results.NotFound();
-        res.Headers.CacheControl = v == SoundUploads.ContentRevision(found.Bytes).ToString(System.Globalization.CultureInfo.InvariantCulture)
-            ? "private, max-age=31536000, immutable" : "no-store";
-        res.Headers.XContentTypeOptions = "nosniff";
-        return Results.File(found.Bytes, found.ContentType);
-    }
-
-    internal static async Task<IResult> UploadSoundAsync(
-        string kind, string? configVersion, Stream body, string? contentType, ConfigStore cfg, SoundUploads sounds)
-    {
-        if (!SoundUploads.IsValidKind(kind)) return Results.NotFound(new { error = "Unknown notification sound" });
-        if (cfg.VersionConflict(configVersion)) return Results.Json(new { error = ConfigStore.Conflict }, statusCode: StatusCodes.Status409Conflict);
-        var bytes = await SoundUploads.ReadBounded(body);
-        lock (IconCommit)
-        {
-            if (cfg.VersionConflict(configVersion)) return Results.Json(new { error = ConfigStore.Conflict }, statusCode: StatusCodes.Status409Conflict);
-            var err = sounds.Save(kind, contentType, bytes);
-            if (err is not null) return Results.BadRequest(new { error = err });
-            cfg.Touch();
-            return Results.Ok(new { version = cfg.VersionText, rev = sounds.Revision(kind)?.ToString(System.Globalization.CultureInfo.InvariantCulture) });
         }
     }
 
@@ -1939,3 +2050,6 @@ public partial class Program
             ? KeySender.AccessibilityHint
             : "The shortcut failed. The agent log on the computer has the details.";
 }
+
+record KioskBatteryReport(int Level, bool Charging, int Limit);
+record KioskBatteryState(int Level, bool Charging, int Limit, long UpdatedAtMs);

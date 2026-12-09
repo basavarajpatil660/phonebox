@@ -171,14 +171,11 @@ public static class Lan
         || path == "/api/octoprint"
         // the Website status widget: each site's id, name and last result (read-only; never the address; /api/websites/test stays local)
         || path == "/api/websites"
-        // the Task board widget: card titles, due dates, board, list and label names (read-only; never the key, the token or a
-        // link), and opening a card on the PC by id, which the agent checks against the widget's own option and its own list
-        || path == "/api/trello" || path == "/api/trello/open"
         // the phone app's own update for a phone without a USB data connection (#1274): the APK of the latest release, as
         // checked against its SHA256SUMS, only for an Android app older than it. No parameters, so nothing else is served
         || path == "/api/app/apk"
         || path.StartsWithSegments("/api/work") || path.StartsWithSegments("/api/procs") || path.StartsWithSegments("/api/run")
-        || path.StartsWithSegments("/api/apps") || path.StartsWithSegments("/api/shortcuts/icon") || path.StartsWithSegments("/api/sound") || path.StartsWithSegments("/api/console") || path == "/api/dictate"
+        || path.StartsWithSegments("/api/apps") || path.StartsWithSegments("/api/shortcuts/icon") || path.StartsWithSegments("/api/console") || path == "/api/dictate"
         // the Steam library widget: the list of installed games, an installed game's cover (the tiles' <img>), and starting a
         // game (off unless the asking widget, on an enabled page, allows it). /api/steam/games, the settings page's picker, stays local.
         || path == "/api/steam/library" || path == "/api/steam/cover" || path == "/api/steam/launch"
@@ -193,18 +190,7 @@ public static class Lan
     /// <summary>The webhook API: other machines on the network (or Tailscale) may push data with the same token.</summary>
     public static bool IsWebhook(PathString path) =>
         path.StartsWithSegments("/api/push") || path.StartsWithSegments("/api/notify")
-        || path.StartsWithSegments("/api/goto") || path.StartsWithSegments("/api/refresh")
-        // Copilot CLI remote approval: the bridge registers, polls and cancels its request; only the phone decides
-        || IsCopilotBridge(path);
-
-    /// <summary>The Copilot bridge's own paths: register (the endpoint), read and cancel by id. The audit <c>/history</c> stays local.</summary>
-    private static bool IsCopilotBridge(PathString path)
-    {
-        if (path == CopilotApprovals.Endpoint) return true;
-        if (!path.StartsWithSegments(CopilotApprovals.Endpoint, out var rest)) return false;
-        var id = rest.Value![1..];
-        return id.Length > 0 && !id.Contains('/') && !id.Equals("history", StringComparison.OrdinalIgnoreCase);
-    }
+        || path.StartsWithSegments("/api/goto") || path.StartsWithSegments("/api/refresh");
 
     internal enum LanAccess { Denied, Phone, Webhook, PairingClaim }
 

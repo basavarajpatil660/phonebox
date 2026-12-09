@@ -34,16 +34,16 @@
         <value>Telefon bağlandı ({0})</value>
     </data>
     <data xml:space="preserve" name="disconnected">
-        <value>Bağlı telefon yok</value>
+        <value>Telefon bağlanmadı</value>
     </data>
     <data xml:space="preserve" name="tooltipConnected">
         <value>PhoneBox — telefon bağlandı</value>
     </data>
     <data xml:space="preserve" name="tooltipWaiting">
-        <value>PhoneBox — telefon bekleniyor</value>
+        <value>PhoneBox — telefon bekle</value>
     </data>
     <data xml:space="preserve" name="autostartError">
-        <value>Başlangıç kısayolu değiştirilemedi: {0}</value>
+        <value>Başlatma kısayolunu değiştirilemedi: {0}</value>
     </data>
     <data xml:space="preserve" name="portTaken">
         <value>PhoneBox başlatılamıyor: {0} numaralı portu {1} kullanıyor. O programı kapatın ve PhoneBox'ı yeniden başlatın.</value>

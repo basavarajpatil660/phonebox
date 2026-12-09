@@ -11,12 +11,16 @@ namespace PhoneBox.Agent;
 /// TLS with the certificate the app pins (handed over adb), needs the key the PhoneBox app made (read over adb), and serves
 /// only the phone API.</item>
 /// <item>The optional Wi-Fi port only serves the phone API, only over TLS, and only with the paired token.</item>
+/// <item>The legacy kiosk port is plain HTTP for Android 4.x browsers, so it is token-gated and serves only the kiosk
+/// files plus the panel paths the Wi-Fi allow-list already exposes.</item>
 /// </list>
 /// </summary>
 /// <param name="lanPort">The Wi-Fi listener's port, or null when the agent did not open one.</param>
 /// <param name="spotifyCallback">True for the browser's return from the Spotify sign-in, which a foreign site starts.</param>
+/// <param name="kioskPort">The legacy panel's plain-HTTP port, or null when it is off.</param>
+/// <param name="kioskAllowed">True when the request carries the kiosk token (query, cookie or bearer header).</param>
 internal sealed class RequestGate(int localPort, string[] sameOrigins, UsbLink usb, int? lanPort, ConfigStore config,
-    Func<HttpContext, bool> spotifyCallback, ILogger log)
+    Func<HttpContext, bool> spotifyCallback, ILogger log, int? kioskPort = null, Func<HttpContext, bool>? kioskAllowed = null)
 {
     /// <summary>
     /// True when the request came from the iOS companion app, either by the explicit <c>X-PhoneBox-Platform: ios</c>
@@ -47,6 +51,13 @@ internal sealed class RequestGate(int localPort, string[] sameOrigins, UsbLink u
         path.StartsWithSegments("/api/bridge") && !path.Equals("/api/bridge/notification/test", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
+    /// What the kiosk port may serve: its own generated files and icons, and the panel API paths that already travel
+    /// over Wi-Fi. Settings, pairing start/cancel and the kiosk token itself stay on the local port.
+    /// </summary>
+    public static bool IsKioskPath(PathString path) =>
+        path.StartsWithSegments("/kiosk") || path == "/favicon.ico" || path == "/api/proxy" || path == "/api/kiosk-battery" || Lan.AllowedOverLan(path);
+
+    /// <summary>
     /// True while a request on this port with this key may reach a phone path: the USB key check or the Wi-Fi check, the
     /// same ones <see cref="InvokeAsync"/> makes. A stream that stays open asks again with what its request carried, so a
     /// key that is revoked (a new Wi-Fi key, Wi-Fi turned off, a phone unplugged) ends it. Never true for the local port.
@@ -63,7 +74,22 @@ internal sealed class RequestGate(int localPort, string[] sameOrigins, UsbLink u
     public async Task InvokeAsync(HttpContext ctx, Func<Task> next)
     {
         var origin = ctx.Request.Headers.Origin.ToString();
-        if (ctx.Connection.LocalPort == usb.Port && ctx.Request.IsHttps)
+        if (kioskPort is { } kiosk && ctx.Connection.LocalPort == kiosk)
+        {
+            // Legacy kiosk: plain HTTP on the LAN, so the token is the only credential. Checked before the path, so a
+            // port scan learns nothing about which paths exist.
+            if (kioskAllowed?.Invoke(ctx) != true)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                return;
+            }
+            if (!IsKioskPath(ctx.Request.Path))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
+                return;
+            }
+        }
+        else if (ctx.Connection.LocalPort == usb.Port && ctx.Request.IsHttps)
         {
             // the phone over USB: only with its app's key, and only the paths the phone uses
             var access = usb.Authorize(ctx.Request.Method, ctx.Request.Path, origin, ctx.Request.Headers.Authorization);
