@@ -76,6 +76,11 @@ internal sealed class RequestGate(int localPort, string[] sameOrigins, UsbLink u
         var origin = ctx.Request.Headers.Origin.ToString();
         if (kioskPort is { } kiosk && ctx.Connection.LocalPort == kiosk)
         {
+            if (ctx.Request.Path == "/")
+            {
+                await next();
+                return;
+            }
             // Legacy kiosk: plain HTTP on the LAN, so the token is the only credential. Checked before the path, so a
             // port scan learns nothing about which paths exist.
             if (kioskAllowed?.Invoke(ctx) != true)

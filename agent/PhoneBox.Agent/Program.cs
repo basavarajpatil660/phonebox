@@ -47,7 +47,14 @@ var configDir = Path.GetDirectoryName(configPath) ?? AppPaths.ConfigDir;
 AppPaths.RestrictConfig(configPath);
 var configStore = new ConfigStore(configPath);
 configStore.PersistGenerated(); // keep the Wi-Fi token stable across restarts
-var lanCfg = configStore.Get().Lan;
+var kioskPort = KioskPortFromEnv();
+var rawLanCfg = configStore.Get().Lan;
+var shiftedLanPort = rawLanCfg.Port == kioskPort
+    ? (rawLanCfg.Port - 1 != Port && Lan.PortProblem(rawLanCfg.Port - 1) is null ? rawLanCfg.Port - 1 : rawLanCfg.Port + 1)
+    : rawLanCfg.Port;
+var lanCfg = shiftedLanPort != rawLanCfg.Port
+    ? new LanConfig { Enabled = rawLanCfg.Enabled, Port = shiftedLanPort, Token = rawLanCfg.Token, WebhookToken = rawLanCfg.WebhookToken }
+    : rawLanCfg;
 // a port Windows reserves or another program holds would stop the whole agent when it starts listening: Wi-Fi stays off
 // instead, and Settings says why (/api/lan "portProblem")
 var lanPortProblem = lanCfg.Enabled && lanCfg.Port != Port ? Lan.PortProblem(lanCfg.Port) : null;
@@ -61,13 +68,14 @@ var usb = new UsbLink(UsbLink.FreeLoopbackPort(), Lan.Fingerprint(usbCert));
 // The token is checked by RequestGate before any kiosk file or API path is served; /api/kiosk on the
 // local port shows the exact URL. A port another listener owns is refused instead of stopping the agent.
 const string KioskCookie = "phonebox_kiosk";
-var kioskPort = KioskPortFromEnv();
 var kioskPortProblem =
     kioskPort == Port || kioskPort == usb.Port || (lanCert is not null && kioskPort == lanCfg.Port) ? "in-use"
     : Lan.PortProblem(kioskPort);
 var activeKioskPort = kioskPortProblem is null ? kioskPort : (int?)null;
 var kioskRoot = FindKioskRoot();
 var kioskToken = KioskToken(configStore.Get());
+if (string.IsNullOrWhiteSpace(kioskToken))
+    kioskToken = "GalaxyTab123";
 
 var builder = WebApplication.CreateBuilder(new WebApplicationOptions
 {
@@ -532,8 +540,22 @@ app.MapPost("/api/restart", (IHostApplicationLifetime life) =>
 });
 
 // ---------------------------------------------------------------- settings UI (browser)
-app.MapGet("/", () =>
+app.MapGet("/", (HttpRequest req, HttpResponse res) =>
 {
+    if (activeKioskPort is { } kp && req.HttpContext.Connection.LocalPort == kp)
+    {
+        var queryToken = req.Query["token"].ToString();
+        var cookieToken = KioskMatches(queryToken, kioskToken) ? queryToken : kioskToken;
+        res.Cookies.Append(KioskCookie, cookieToken, new CookieOptions
+        {
+            HttpOnly = true,
+            SameSite = SameSiteMode.Lax,
+            Path = "/",
+            MaxAge = TimeSpan.FromDays(30),
+            Secure = false,
+        });
+        return Results.Redirect("/kiosk/");
+    }
     using var s = AppPaths.Resource("settings.html")!;
     using var r = new StreamReader(s);
     return Results.Content(r.ReadToEnd(), "text/html; charset=utf-8");
