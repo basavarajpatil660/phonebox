@@ -48,6 +48,7 @@ AppPaths.RestrictConfig(configPath);
 var configStore = new ConfigStore(configPath);
 configStore.PersistGenerated(); // keep the Wi-Fi token stable across restarts
 var kioskPort = KioskPortFromEnv();
+var startupNotices = OperatingSystem.IsWindows() ? EnsureWindowsPortsReady(Port, kioskPort) : [];
 var rawLanCfg = configStore.Get().Lan;
 var shiftedLanPort = rawLanCfg.Port == kioskPort
     ? (rawLanCfg.Port - 1 != Port && Lan.PortProblem(rawLanCfg.Port - 1) is null ? rawLanCfg.Port - 1 : rawLanCfg.Port + 1)
@@ -203,6 +204,8 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<HostFailure>());
 builder.Services.AddResponseCompression(options => { options.EnableForHttps = true; });
 
 var app = builder.Build();
+foreach (var (level, message) in startupNotices)
+    app.Logger.Log(level, "{Message}", message);
 // Compress the kiosk bundle and API responses over the tablet's slow Wi-Fi link.
 app.UseWhen(ctx => ctx.Request.Path.StartsWithSegments("/kiosk") || ctx.Request.Path.StartsWithSegments("/agent/api"), appBuilder =>
 {
@@ -1763,7 +1766,7 @@ app.MapDelete("/api/settings/shortcut-icon", (string id, HttpRequest req, Config
 });
 
 app.Lifetime.ApplicationStarted.Register(() =>
-    app.Logger.LogInformation("PhoneBox agent {Version} ready on http://127.0.0.1:{Port}, phone USB port {UsbPort} (config: {Path})",
+    app.Logger.LogInformation("PhoneBox agent {Version} ready on http://127.0.0.1:{Port}/, phone USB port {UsbPort} (config: {Path})",
         AppPaths.Version, Port, usb.Port, configPath));
 if (lanPortProblem is not null)
     app.Lifetime.ApplicationStarted.Register(() => app.Logger.LogWarning(
@@ -1772,13 +1775,25 @@ if (lanPortProblem is not null)
         OperatingSystem.IsWindows() && lanPortProblem == "reserved"
             ? "; `netsh interface ipv4 show excludedportrange protocol=tcp` lists the ports Windows reserves" : ""));
 if (activeKioskPort is { } kioskReady)
-    app.Lifetime.ApplicationStarted.Register(() => app.Logger.LogInformation(
-        "Legacy kiosk on http://0.0.0.0:{KioskPort}/kiosk (token required; GET /api/kiosk on the local port gives the URL)",
-        kioskReady));
+    app.Lifetime.ApplicationStarted.Register(() =>
+    {
+        var lanHosts = Lan.Addresses();
+        var kioskUrls = lanHosts.Count > 0
+            ? string.Join(", ", lanHosts.Select(h => $"http://{h}:{kioskReady}/"))
+            : $"http://127.0.0.1:{kioskReady}/";
+        app.Logger.LogInformation(
+            "Legacy kiosk ready at {KioskUrls} (also http://127.0.0.1:{KioskPort}/ and http://0.0.0.0:{KioskPort}/kiosk; token required, GET /api/kiosk on the local port gives the URL)",
+            kioskUrls, kioskReady, kioskReady);
+    });
 if (kioskPortProblem is not null)
-    app.Lifetime.ApplicationStarted.Register(() => app.Logger.LogWarning(
-        "Legacy kiosk is off: port {KioskPort} could not be opened ({Problem}). Set PHONEBOX_KIOSK_PORT to another port",
-        kioskPort, kioskPortProblem));
+    app.Lifetime.ApplicationStarted.Register(() =>
+    {
+        var holder = ListeningPorts.ProgramOn(IPAddress.Any, kioskPort);
+        var holderNote = holder is not null ? $" held by {holder}" : "";
+        app.Logger.LogWarning(
+            "Legacy kiosk is off: port {KioskPort} could not be opened ({Problem}{HolderNote}). Set PHONEBOX_KIOSK_PORT to another port",
+            kioskPort, kioskPortProblem, holderNote);
+    });
 if (kioskRoot is null)
     app.Lifetime.ApplicationStarted.Register(() => app.Logger.LogWarning(
         "Legacy kiosk files not found: run `npm run build` in tools/legacy-panel or set PHONEBOX_KIOSK_DIR"));
@@ -1789,23 +1804,30 @@ if (kioskRoot is null)
 var hostFailure = app.Services.GetRequiredService<HostFailure>();
 
 // macOS, running as PhoneBox.app: the main thread belongs to the menu bar icon and the host runs beside it (MenuBarHost)
+var startupFailed = false;
 try
 {
     if (!MenuBarHost.TryRun(app, args, endpoint, configDir)) app.Run();
 }
 // should the host ever pass the failure it stopped for on (it is logged above), the exit code below still says it
 catch (Exception) when (hostFailure.Failures.Count > 0) { }
+catch (Exception ex)
+{
+    startupFailed = true;
+    app.Logger.LogCritical(ex, "PhoneBox agent failed to start or bind ports (local={LocalPort}, kiosk={KioskPort}): {Message}",
+        Port, activeKioskPort, ex.Message);
+}
 
 // Restart requested from the settings page (e.g. Wi-Fi turned on): hand over to a fresh instance.
 single.ReleaseMutex();
 single.Dispose();
 var restartUnderServiceManager = false;
-if (AppRestart.Requested && (AppRestart.Executable ?? Environment.ProcessPath) is { } exe)
+if (!startupFailed && AppRestart.Requested && (AppRestart.Executable ?? Environment.ProcessPath) is { } exe)
 {
     if (AppRestart.ServiceManaged(Environment.GetEnvironmentVariable, Environment.ProcessId, AppRestart.ParentName)) restartUnderServiceManager = true;
     else System.Diagnostics.Process.Start(AppRestart.StartInfo(exe, args));
 }
-Environment.ExitCode = HostFailure.ExitCodeFor(restartUnderServiceManager, hostFailure.Failures.Count > 0);
+Environment.ExitCode = HostFailure.ExitCodeFor(restartUnderServiceManager, startupFailed || hostFailure.Failures.Count > 0);
 
 /// <summary>The kiosk listener's port: PHONEBOX_KIOSK_PORT, or 8767. Ports below 1024 need elevation, so they are ignored.</summary>
 static int KioskPortFromEnv()
@@ -2071,6 +2093,108 @@ public partial class Program
         error.Contains(KeySender.AccessibilityHint, StringComparison.Ordinal)
             ? KeySender.AccessibilityHint
             : "The shortcut failed. The agent log on the computer has the details.";
+
+    internal static List<(LogLevel Level, string Message)> EnsureWindowsPortsReady(
+        int localPort, int kioskPort, Func<string[], (int ExitCode, string Output)>? runNetsh = null)
+    {
+        var notices = new List<(LogLevel Level, string Message)>();
+        var exec = runNetsh ?? RunNetsh;
+        try
+        {
+            var showProxy = exec(["interface", "portproxy", "show", "v4tov4"]);
+            if (showProxy.ExitCode == 0 && !string.IsNullOrWhiteSpace(showProxy.Output))
+            {
+                foreach (var (listenAddress, listenPort) in ParsePortProxyRules(showProxy.Output))
+                {
+                    if (listenPort != localPort && listenPort != kioskPort) continue;
+                    var deleteProxy = exec([
+                        "interface", "portproxy", "delete", "v4tov4",
+                        $"listenport={listenPort.ToString(CultureInfo.InvariantCulture)}",
+                        $"listenaddress={listenAddress}",
+                    ]);
+                    if (deleteProxy.ExitCode == 0)
+                    {
+                        notices.Add((LogLevel.Information,
+                            $"Removed conflicting Windows portproxy rule on {listenAddress}:{listenPort}."));
+                    }
+                    else
+                    {
+                        var detail = string.IsNullOrWhiteSpace(deleteProxy.Output) ? "" : $" ({deleteProxy.Output.Trim()})";
+                        notices.Add((LogLevel.Warning,
+                            $"Windows portproxy rule on {listenAddress}:{listenPort} conflicts with PhoneBox and could not be removed automatically (run as Administrator: netsh interface portproxy delete v4tov4 listenport={listenPort} listenaddress={listenAddress}){detail}."));
+                    }
+                }
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            notices.Add((LogLevel.Warning, $"Windows portproxy check failed: {ex.Message}"));
+        }
+
+        try
+        {
+            var ruleName = $"PhoneBoxLite Kiosk {kioskPort.ToString(CultureInfo.InvariantCulture)}";
+            var showRule = exec(["advfirewall", "firewall", "show", "rule", $"name={ruleName}"]);
+            if (showRule.ExitCode != 0)
+            {
+                var addRule = exec([
+                    "advfirewall", "firewall", "add", "rule",
+                    $"name={ruleName}", "dir=in", "action=allow", "protocol=TCP",
+                    $"localport={kioskPort.ToString(CultureInfo.InvariantCulture)}", "profile=any",
+                ]);
+                if (addRule.ExitCode == 0)
+                {
+                    notices.Add((LogLevel.Information,
+                        $"Added Windows Firewall inbound allow rule '{ruleName}' for TCP port {kioskPort}."));
+                }
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Non-admin startup must never crash on firewall checks.
+        }
+
+        return notices;
+    }
+
+    internal static IReadOnlyList<(string ListenAddress, int ListenPort)> ParsePortProxyRules(string output)
+    {
+        var rules = new List<(string ListenAddress, int ListenPort)>();
+        foreach (var rawLine in output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            var tokens = rawLine.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            if (tokens.Length != 4) continue;
+            if (!int.TryParse(tokens[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var listenPort)
+                || listenPort is < 1 or > 65535) continue;
+            if (!int.TryParse(tokens[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out var connectPort)
+                || connectPort is < 1 or > 65535) continue;
+            rules.Add((tokens[0], listenPort));
+        }
+        return rules;
+    }
+
+    private static (int ExitCode, string Output) RunNetsh(string[] args)
+    {
+        var psi = new System.Diagnostics.ProcessStartInfo("netsh")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        foreach (var arg in args) psi.ArgumentList.Add(arg);
+        using var proc = System.Diagnostics.Process.Start(psi);
+        if (proc is null) return (-1, "Failed to start netsh");
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+        var stderrTask = proc.StandardError.ReadToEndAsync();
+        if (!proc.WaitForExit(3000))
+        {
+            try { proc.Kill(entireProcessTree: true); } catch { }
+            return (-1, "Timed out running netsh");
+        }
+        var combined = (stdoutTask.GetAwaiter().GetResult() + " " + stderrTask.GetAwaiter().GetResult()).Trim();
+        return (proc.ExitCode, combined);
+    }
 }
 
 record KioskBatteryReport(int Level, bool Charging, int Limit);
